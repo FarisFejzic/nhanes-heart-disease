@@ -1,0 +1,12 @@
+data/raw/*.xpt
+data/interim/*.csv
+data/processed/*.csv
+
+.ipynb_checkpoints/
+*/.ipynb_checkpoints/
+
+venv/
+.venv/
+env/
+
+.vscode/
