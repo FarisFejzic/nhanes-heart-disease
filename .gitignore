@@ -9,4 +9,10 @@ venv/
 .venv/
 env/
 
+results/
+models/
+
+__pycache__
+
+
 .vscode/
