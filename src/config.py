@@ -24,7 +24,7 @@ METRICS_DIR     = os.path.join(RESULTS_DIR, "metrics")
 PLOTS_DIR       = os.path.join(RESULTS_DIR, "plots")
 PREDICTIONS_DIR = os.path.join(RESULTS_DIR, "predictions")
 LOGS_DIR        = os.path.join(RESULTS_DIR, "logs")
-TUNING_DIR      = os.path.join(RESULTS_DIR, "tuning")  # for later, when we add Optuna
+TUNING_DIR      = os.path.join(RESULTS_DIR, "tuning")  
 
 # Trained model artifacts 
 MODELS_DIR      = os.path.join(PROJECT_ROOT, "models")
@@ -37,8 +37,7 @@ ALL_OUTPUT_DIRS = [
 
 
 TARGET    = "Heart_Disease"
-DROP_COLS = ["SEQN", "Heart_Disease"]  # dropped from feature matrix
-
+DROP_COLS = ["SEQN", "Heart_Disease"]  
 
 
 # Splits and cross-validation
@@ -81,3 +80,5 @@ METRICS = [
 
 
 PRIMARY_METRIC = "roc_auc"
+
+N_TRIALS = 50

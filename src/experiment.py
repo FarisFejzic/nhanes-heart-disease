@@ -1,17 +1,17 @@
 
-import os
-import random
-import time
-
 import numpy as np
 import pandas as pd
 import joblib
 import tensorflow as tf
+import os
+import sys
+import random
+import time
 from sklearn.model_selection import StratifiedKFold
-
 from src import config
 from src.data import load_dataset, summarize_split
 from src.models import build_model
+from src.tuning import tune_model
 from src.evaluation import (
     compute_metrics,
     plot_roc_curves,
@@ -20,8 +20,10 @@ from src.evaluation import (
     plot_metrics_comparison,
 )
 
+
+# setup
+
 def setup():
-    """Set seeds, create output directories, return the CV splitter."""
     np.random.seed(config.SEED)
     random.seed(config.SEED)
     tf.random.set_seed(config.SEED)
@@ -29,7 +31,6 @@ def setup():
     for directory in config.ALL_OUTPUT_DIRS:
         os.makedirs(directory, exist_ok=True)
 
-    # One CV splitter, reused across every model — guarantees identical folds
     cv = StratifiedKFold(
         n_splits=config.N_FOLDS,
         shuffle=True,
@@ -37,8 +38,10 @@ def setup():
     )
     return cv
 
-def run_cv(model_name, X_train, y_train, cv):
-    """Run k-fold CV for one model. Returns a list of per-fold metric dicts."""
+
+# core experiment
+
+def run_cv(model_name, X_train, y_train, cv, params=None):
     fold_metrics = []
 
     for fold_idx, (train_idx, val_idx) in enumerate(cv.split(X_train, y_train)):
@@ -47,8 +50,7 @@ def run_cv(model_name, X_train, y_train, cv):
         y_fold_train = y_train.iloc[train_idx]
         y_fold_val   = y_train.iloc[val_idx]
 
-        # Fresh model per fold — no state carries between folds
-        model = build_model(model_name, y_train=y_fold_train)
+        model = build_model(model_name, y_train=y_fold_train, params=params)
         model.fit(X_fold_train, y_fold_train)
 
         y_pred  = model.predict(X_fold_val)
@@ -61,43 +63,55 @@ def run_cv(model_name, X_train, y_train, cv):
     return fold_metrics
 
 
-def run_one_experiment(dataset_name, model_name, X_train, X_test, y_train, y_test, cv):
-    """Full pipeline for one (dataset, model) combination."""
-    print(f"  → {config.MODEL_LABELS[model_name]:<22}", end="", flush=True)
+def run_one_experiment(dataset_name, model_name, X_train, X_test, y_train, y_test, cv, tune=False):
+    label = config.MODEL_LABELS[model_name]
     t0 = time.perf_counter()
 
-    # 1. Cross-validation on training set
-    fold_metrics = run_cv(model_name, X_train, y_train, cv)
+    # optional tuning step before CV/fit
+    best_params = None
+    if tune:
+        print(f"  → {label:<22}   tuning {config.N_TRIALS} trials...", flush=True)
+        best_params, best_value = tune_model(
+            model_name, dataset_name, X_train, y_train, cv,
+            n_trials=config.N_TRIALS,
+        )
+        print(f"    best CV AUC: {best_value:.4f}   params: {best_params}")
 
-    # 2. Final fit on full training set
-    final_model = build_model(model_name, y_train=y_train)
+    # CV with chosen params (None means defaults)
+    fold_metrics = run_cv(model_name, X_train, y_train, cv, params=best_params)
+
+    # final fit on full training data
+    final_model = build_model(model_name, y_train=y_train, params=best_params)
     final_model.fit(X_train, y_train)
 
-    # 3. Test set evaluation
+    # test evaluation
     y_pred  = final_model.predict(X_test)
     y_proba = final_model.predict_proba(X_test)[:, 1]
     test_metrics = compute_metrics(y_test, y_pred, y_proba)
 
     elapsed = time.perf_counter() - t0
 
-    # 4. Save trained model
-    model_path = os.path.join(config.MODELS_DIR, f"{dataset_name}_{model_name}.joblib")
+    # save artifacts
+    suffix = "_tuned" if tune else ""
+    model_path = os.path.join(config.MODELS_DIR, f"{dataset_name}_{model_name}{suffix}.joblib")
     joblib.dump(final_model, model_path)
 
-    # 5. Save test predictions for later statistical tests / plots
-    pred_path = os.path.join(config.PREDICTIONS_DIR, f"{dataset_name}_{model_name}.csv")
+    pred_path = os.path.join(config.PREDICTIONS_DIR, f"{dataset_name}_{model_name}{suffix}.csv")
     pd.DataFrame({
         "y_true":  y_test.values if hasattr(y_test, "values") else y_test,
         "y_pred":  y_pred,
         "y_proba": y_proba,
     }).to_csv(pred_path, index=False)
 
-    print(f"  ({elapsed:6.1f}s)   AUC: {test_metrics['roc_auc']:.4f}   F1: {test_metrics['f1']:.4f}")
+    prefix = "  → " if not tune else "    "
+    print(f"{prefix}{label:<22}  ({elapsed:6.1f}s)   AUC: {test_metrics['roc_auc']:.4f}   F1: {test_metrics['f1']:.4f}")
 
     return fold_metrics, test_metrics
 
+
+# result collection
+
 def append_cv_rows(rows_list, dataset_name, model_name, fold_metrics):
-    """Append per-fold metrics to long-format collection."""
     for fold_data in fold_metrics:
         fold = fold_data["fold"]
         for metric_name in config.METRICS:
@@ -111,7 +125,6 @@ def append_cv_rows(rows_list, dataset_name, model_name, fold_metrics):
 
 
 def append_test_rows(rows_list, dataset_name, model_name, test_metrics):
-    """Append test metrics to long-format collection."""
     for metric_name in config.METRICS:
         rows_list.append({
             "dataset": dataset_name,
@@ -120,12 +133,16 @@ def append_test_rows(rows_list, dataset_name, model_name, test_metrics):
             "value":   test_metrics[metric_name],
         })
 
-def aggregate_and_plot(test_df):
-    """Read predictions from disk and generate all comparison plots."""
+
+# aggregation and plots
+
+def aggregate_and_plot(test_df, tune=False):
+    suffix = "_tuned" if tune else ""
+
     for dataset in config.DATASETS:
         predictions = {}
         for model_name in config.MODELS:
-            pred_path = os.path.join(config.PREDICTIONS_DIR, f"{dataset}_{model_name}.csv")
+            pred_path = os.path.join(config.PREDICTIONS_DIR, f"{dataset}_{model_name}{suffix}.csv")
             if not os.path.exists(pred_path):
                 continue
             df = pd.read_csv(pred_path)
@@ -139,40 +156,49 @@ def aggregate_and_plot(test_df):
             continue
 
         plot_roc_curves(dataset, predictions,
-                        os.path.join(config.PLOTS_DIR, f"{dataset}_roc.png"))
+                        os.path.join(config.PLOTS_DIR, f"{dataset}_roc{suffix}.png"))
         plot_pr_curves(dataset, predictions,
-                       os.path.join(config.PLOTS_DIR, f"{dataset}_pr.png"))
+                       os.path.join(config.PLOTS_DIR, f"{dataset}_pr{suffix}.png"))
         plot_confusion_matrices(dataset, predictions,
-                                os.path.join(config.PLOTS_DIR, f"{dataset}_confusion.png"))
+                                os.path.join(config.PLOTS_DIR, f"{dataset}_confusion{suffix}.png"))
 
     plot_metrics_comparison(test_df,
-                            os.path.join(config.PLOTS_DIR, "metrics_comparison.png"))
+                            os.path.join(config.PLOTS_DIR, f"metrics_comparison{suffix}.png"))
 
 
-def print_summary(test_df):
-    """Print a clean comparison table to the console."""
+def print_summary(test_df, tune=False):
+    label = "TUNED" if tune else "DEFAULT"
     print(f"\n{'=' * 70}")
-    print(f"  FINAL SUMMARY — Primary metric: {config.PRIMARY_METRIC}")
+    print(f"  FINAL SUMMARY ({label}) — Primary metric: {config.PRIMARY_METRIC}")
     print(f"{'=' * 70}")
 
     primary = test_df[test_df["metric"] == config.PRIMARY_METRIC]
     pivot = primary.pivot(index="model", columns="dataset", values="value")
-    pivot = pivot.reindex(config.MODELS)  # consistent model order
+    pivot = pivot.reindex(config.MODELS)
 
     print(pivot.round(4).to_string())
 
 
-def main():
+# main
+
+def main(tune=False):
+    label = "TUNED" if tune else "DEFAULT"
     print("\n" + "=" * 70)
-    print("  NHANES HEART DISEASE — MODEL COMPARISON HARNESS")
+    print(f"  NHANES HEART DISEASE — MODEL COMPARISON HARNESS ({label})")
     print(f"  Datasets : {config.DATASETS}")
     print(f"  Models   : {config.MODELS}")
     print(f"  Seed     : {config.SEED}")
     print(f"  CV folds : {config.N_FOLDS}")
+    if tune:
+        print(f"  Trials   : {config.N_TRIALS} per (dataset, model)")
     print("=" * 70)
 
     start_time = time.perf_counter()
     cv = setup()
+
+    suffix   = "_tuned" if tune else ""
+    cv_path  = os.path.join(config.METRICS_DIR, f"cv_results{suffix}.csv")
+    test_path = os.path.join(config.METRICS_DIR, f"test_results{suffix}.csv")
 
     cv_rows   = []
     test_rows = []
@@ -187,22 +213,26 @@ def main():
                 fold_metrics, test_metrics = run_one_experiment(
                     dataset_name, model_name,
                     X_train, X_test, y_train, y_test, cv,
+                    tune=tune,
                 )
+                if fold_metrics is None:
+                    continue
                 append_cv_rows(cv_rows, dataset_name, model_name, fold_metrics)
                 append_test_rows(test_rows, dataset_name, model_name, test_metrics)
+
+
+                pd.DataFrame(cv_rows).to_csv(cv_path, index=False)
+                pd.DataFrame(test_rows).to_csv(test_path, index=False)
+
             except Exception as e:
                 print(f"\n  ✗ FAILED {model_name} on {dataset_name}: {type(e).__name__}: {e}")
                 continue
 
-    # Persist results
     cv_df   = pd.DataFrame(cv_rows)
     test_df = pd.DataFrame(test_rows)
-    cv_df.to_csv(os.path.join(config.METRICS_DIR, "cv_results.csv"), index=False)
-    test_df.to_csv(os.path.join(config.METRICS_DIR, "test_results.csv"), index=False)
 
-    # Plots and summary
-    aggregate_and_plot(test_df)
-    print_summary(test_df)
+    aggregate_and_plot(test_df, tune=tune)
+    print_summary(test_df, tune=tune)
 
     total_time = time.perf_counter() - start_time
     print(f"\n  Total runtime : {total_time / 60:.1f} minutes")
@@ -210,4 +240,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    tune_flag = "--tune" in sys.argv
+    main(tune=tune_flag)

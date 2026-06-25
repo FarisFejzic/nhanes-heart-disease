@@ -14,21 +14,30 @@ from scikeras.wrappers import KerasClassifier
 
 from src import config
 
-def build_model(name, y_train=None):
+
+# public api
+
+def build_model(name, y_train=None, params=None):
+    """Build a model by name. If params is given, it overrides defaults."""
+    params = params or {}
+
     builders = {
-        "lr":  _make_lr,
-        "rf":  _make_rf,
-        "xgb": lambda: _make_xgb(y_train),
-        "svm": _make_svm,
-        "mlp": lambda: _make_mlp(y_train),
+        "lr":  lambda: _make_lr(params),
+        "rf":  lambda: _make_rf(params),
+        "xgb": lambda: _make_xgb(y_train, params),
+        "svm": lambda: _make_svm(params),
+        "mlp": lambda: _make_mlp(y_train, params),
     }
     if name not in builders:
         raise ValueError(f"Unknown model name '{name}'. Valid: {config.MODELS}")
     return builders[name]()
 
-def _make_lr():
-    """Logistic Regression with StandardScaler pipeline."""
+
+# model builders
+
+def _make_lr(params):
     lr = LogisticRegression(
+        C=params.get("C", 1.0),
         max_iter=1000,
         class_weight="balanced",
         random_state=config.SEED,
@@ -39,39 +48,45 @@ def _make_lr():
     ])
 
 
-def _make_rf():
-    """Random Forest. No scaling needed (tree-based)."""
+def _make_rf(params):
     return RandomForestClassifier(
-        n_estimators=200,
-        class_weight="balanced",
-        random_state=config.SEED,
-        n_jobs=-1,
+        n_estimators      = params.get("n_estimators", 200),
+        max_depth         = params.get("max_depth", None),
+        min_samples_split = params.get("min_samples_split", 2),
+        min_samples_leaf  = params.get("min_samples_leaf", 1),
+        max_features      = params.get("max_features", "sqrt"),
+        class_weight      = "balanced",
+        random_state      = config.SEED,
+        n_jobs            = -1,
     )
 
 
-def _make_xgb(y_train):
-    """XGBoost with scale_pos_weight for imbalance. No scaling needed."""
+def _make_xgb(y_train, params):
     spw = _compute_scale_pos_weight(y_train) if y_train is not None else 1.0
     return xgb.XGBClassifier(
-        n_estimators=200,
-        max_depth=6,
-        learning_rate=0.1,
-        scale_pos_weight=spw,
-        eval_metric="logloss",
-        random_state=config.SEED,
-        n_jobs=-1,
+        n_estimators     = params.get("n_estimators", 200),
+        max_depth        = params.get("max_depth", 6),
+        learning_rate    = params.get("learning_rate", 0.1),
+        min_child_weight = params.get("min_child_weight", 1),
+        subsample        = params.get("subsample", 1.0),
+        colsample_bytree = params.get("colsample_bytree", 1.0),
+        reg_lambda       = params.get("reg_lambda", 1.0),
+        gamma            = params.get("gamma", 0.0),
+        scale_pos_weight = spw,
+        eval_metric      = "logloss",
+        random_state     = config.SEED,
+        n_jobs           = -1,
     )
 
 
-def _make_svm():
-    """SVM (RBF) with StandardScaler pipeline. Slowest model."""
+def _make_svm(params):
     svm = SVC(
-        kernel="rbf",
-        C=1.0,
-        gamma="scale",
-        class_weight="balanced",
-        probability=True,  # required for predict_proba
-        random_state=config.SEED,
+        kernel       = "rbf",
+        C            = params.get("C", 1.0),
+        gamma        = params.get("gamma", "scale"),
+        class_weight = "balanced",
+        probability  = True,
+        random_state = config.SEED,
     )
     return Pipeline([
         ("scaler", StandardScaler()),
@@ -79,8 +94,7 @@ def _make_svm():
     ])
 
 
-def _make_mlp(y_train):
-    """Keras MLP wrapped via scikeras, with StandardScaler pipeline."""
+def _make_mlp(y_train, params):
     if y_train is not None:
         class_weights = compute_class_weight(
             class_weight="balanced",
@@ -93,48 +107,55 @@ def _make_mlp(y_train):
 
     mlp = KerasClassifier(
         model=_build_keras_mlp,
-        epochs=50,
-        batch_size=64,
-        verbose=0,
-        validation_split=0.1,
+        model__hidden_1 = params.get("hidden_1", 128),
+        model__hidden_2 = params.get("hidden_2", 64),
+        model__dropout  = params.get("dropout", 0.3),
+        optimizer       = "adam",
+        optimizer__learning_rate = params.get("learning_rate", 1e-3),
+        epochs          = 50,
+        batch_size      = params.get("batch_size", 64),
+        validation_split = 0.1,
+        verbose         = 0,
         callbacks=[
             keras.callbacks.EarlyStopping(
                 monitor="val_loss",
-                patience=10,
+                patience=8,
                 restore_best_weights=True,
             ),
         ],
-        class_weight=cw_dict,
-        random_state=config.SEED,
+        class_weight = cw_dict,
+        random_state = config.SEED,
     )
     return Pipeline([
         ("scaler", StandardScaler()),
         ("mlp", mlp),
     ])
 
+
+# helpers
+
 def _compute_scale_pos_weight(y):
-    """scale_pos_weight = n_neg / n_pos. Used by XGBoost for imbalance."""
     y = np.asarray(y)
     n_pos = (y == 1).sum()
     n_neg = (y == 0).sum()
     return float(n_neg) / float(max(n_pos, 1))
 
-def _build_keras_mlp(meta):
 
+def _build_keras_mlp(meta, hidden_1=128, hidden_2=64, dropout=0.3):
+    """Keras MLP architecture. n_features comes from scikeras meta dict."""
     n_features = meta["n_features_in_"]
 
     model = keras.Sequential([
         keras.layers.Input(shape=(n_features,)),
-        keras.layers.Dense(128, activation="relu"),
+        keras.layers.Dense(hidden_1, activation="relu"),
         keras.layers.BatchNormalization(),
-        keras.layers.Dropout(0.3),
-        keras.layers.Dense(64, activation="relu"),
+        keras.layers.Dropout(dropout),
+        keras.layers.Dense(hidden_2, activation="relu"),
         keras.layers.BatchNormalization(),
-        keras.layers.Dropout(0.3),
+        keras.layers.Dropout(dropout),
         keras.layers.Dense(1, activation="sigmoid"),
     ])
     model.compile(
-        optimizer=keras.optimizers.Adam(learning_rate=1e-3),
         loss="binary_crossentropy",
         metrics=["accuracy"],
     )

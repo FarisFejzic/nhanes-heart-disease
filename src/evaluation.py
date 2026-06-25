@@ -1,17 +1,3 @@
-"""
-Metrics computation and result plotting for the NHANES harness.
-
-Public functions:
-    compute_metrics(y_true, y_pred, y_proba) -> dict
-    plot_roc_curves(dataset, predictions, save_path)
-    plot_pr_curves(dataset, predictions, save_path)
-    plot_confusion_matrices(dataset, predictions, save_path)
-    plot_metrics_comparison(metrics_df, save_path)
-
-Where 'predictions' is a dict:
-    {model_name: {"y_true": ..., "y_pred": ..., "y_proba": ...}}
-"""
-
 import matplotlib.pyplot as plt
 import seaborn as sns
 from sklearn.metrics import (
@@ -57,7 +43,7 @@ def plot_roc_curves(dataset_name, predictions, save_path):
 
 
 def plot_pr_curves(dataset_name, predictions, save_path):
-    """Overlay Precision-Recall curves for all models on a single figure."""
+    # Plot the ROC curves of all five models together on one figure
     plt.figure(figsize=(8, 6))
     baseline = None
 
@@ -86,7 +72,7 @@ def plot_pr_curves(dataset_name, predictions, save_path):
 
 
 def plot_confusion_matrices(dataset_name, predictions, save_path):
-    """Grid of confusion matrices, one subplot per model, all in one figure."""
+    # Grid of confusion matrices
     n_models = len(predictions)
     fig, axes = plt.subplots(1, n_models, figsize=(4 * n_models, 4))
 
